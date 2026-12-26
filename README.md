@@ -12,21 +12,13 @@ I built it because I needed two things from one home VPN: direct access to local
 
 The same server stack supports three setups without rebuilding containers:
 
-- **Two phone profiles (`wg-tunnel` / WireGuard app):** Use one peer key with two profiles on the same phone (Android only keeps one VPN active at a time).
-  - `HomeLAN`: set `AllowedIPs = 192.168.1.0/24, 10.13.13.0/24` (matching your `LAN_SUBNET` and `INTERNAL_SUBNET`), leave DNS blank, and set `PersistentKeepalive = 25`. Home LAN requests enter the tunnel while all other internet traffic goes straight over Wi-Fi or cellular.
-  - `Proxy Mode`: set `AllowedIPs = 0.0.0.0/0, ::/0`, `DNS = 1.1.1.1`, and put only the apps you want proxied in split-tunneling. Home LAN requests still bypass the upstream proxy on the server.
-- **Per-peer server routing (`PROXY_PEERS`):** Set `PROXY_PEERS=10.13.13.3/32` in `.env` so only listed peers have their internet TCP redirected through `:9999` (and non-LAN UDP `443`/`80` rejected so QUIC falls back to TCP). Other peers exit straight through your home ISP.
-- **Direct-only VPN (`PROXY_ENABLED=false`):** Disables transparent proxying and QUIC/IPv6 rejection. The proxy sidecar enters standby mode and waits for a signal instead of restart-looping.
+- Two profiles on one phone can share a single peer key because Android keeps only one VPN active at a time:
+  - `HomeLAN`: set `AllowedIPs = 192.168.1.0/24, 10.13.13.0/24` (matching `LAN_SUBNET` and `INTERNAL_SUBNET`), leave DNS blank, and set `PersistentKeepalive = 25`. LAN traffic uses the tunnel; everything else stays on Wi-Fi or cellular.
+  - `Proxy Mode`: set `AllowedIPs = 0.0.0.0/0, ::/0`, `DNS = 1.1.1.1`, and split-tunnel only the apps you want proxied. Home LAN traffic still bypasses the upstream proxy on the server.
+- Set `PROXY_PEERS=10.13.13.3/32` in `.env` to redirect only specific peers through `:9999` (and reject their non-LAN UDP `443`/`80` so QUIC falls back to TCP). Other peers exit through your home ISP.
+- Set `PROXY_ENABLED=false` for a direct-only VPN with no transparent proxying or QUIC/IPv6 rejection. The proxy sidecar enters standby and waits for a signal instead of restart-looping.
 
-## How it works
-
-1. `scripts/iptables.sh` is mounted into `wireguard` at `/etc/cont-init.d/99-rules.sh` and runs on container startup. In `nat PREROUTING`, traffic to `LAN_SUBNET`, `INTERNAL_SUBNET`, and TCP port `9999` matches `-j RETURN` first, so home LAN and internal tunnel traffic always bypass the proxy and cannot trigger self-redirect loops.
-2. When `DNS_REDIRECT=true`, `wg0` UDP and TCP port `53` are redirected to the built-in CoreDNS instance inside `wireguard` using `coredns/Corefile` (`cache 300`, forwarding to `1.1.1.1` and `8.8.8.8`, returning empty `NOERROR` responses for `AAAA` queries).
-3. When `PROXY_ENABLED=true`, remaining `wg0` TCP traffic (all peers, or only `PROXY_PEERS`) is redirected to `:9999`, where `vpn-pool-proxy` shares `wireguard`'s network namespace.
-4. `vpn-pool-proxy` reads the original destination with Linux `SO_ORIGINAL_DST`, checks out a pre-warmed upstream connection, performs the HTTP `CONNECT` or SOCKS5 handshake, and relays traffic bidirectionally using 32 KB pooled buffers.
-5. Each healthy upstream keeps `PROXY_POOL_PER_IP` pre-warmed outer connections (with a 128-entry LRU TLS session cache for burst dials) and prunes idle sockets older than `PROXY_MAX_AGE`. It probes `PROXY_CHECK_TARGET` every `PROXY_CHECK_INTERVAL`, and retries once via the next pooled socket or a fresh dial if a pooled connection goes stale before the handshake completes.
-
-Pre-warming matters for high-RTT HTTPS proxies because it removes the outer TCP and TLS handshake from each new client connection.
+Packet flow internals, pooling behavior, and test commands are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Upstream proxy formats
 
@@ -71,6 +63,36 @@ Add `?sni=proxy.example.com` when connecting by IP to a TLS proxy whose certific
 
 If your host only has standalone `docker-compose` installed, replace `docker compose` with `docker-compose`.
 
+## Adding a new VPN client
+
+Give every physical device its own peer entry in `PEERS`. Sharing one peer key across two active devices makes their endpoints overwrite each other on the server and causes multi-second blackouts. Two profiles on the same phone (such as `HomeLAN` and `Proxy Mode`) can reuse that phone's single key safely.
+
+1. Append the new peer name to `PEERS=` in `.env`, keeping existing names unchanged (for example, `PEERS=phone,laptop,phone2`).
+2. Back up `./config/wg_confs/wg0.conf` if you want a rollback point, apply the change, and recreate `proxy` so it stays attached to `wireguard`'s network namespace:
+
+   ```sh
+   docker compose up -d
+   docker compose up -d --force-recreate proxy
+   ```
+
+3. Confirm existing peers kept their keys and export the new client config or QR code:
+
+   ```sh
+   docker exec wireguard wg show
+   docker exec wireguard /app/show-peer phone2
+   ```
+
+   The generated config file is also saved at `./config/peer_phone2/peer_phone2.conf`. On mobile clients, adding `PersistentKeepalive = 25` under `[Peer]` helps keep NAT mappings alive across Wi-Fi and cellular switches.
+
+Whether you need any proxy-side change depends on your current routing mode:
+
+- If `PROXY_PEERS` is blank (the default) or `PROXY_ENABLED=false`, no proxy-side changes are needed. The new peer inherits the existing rules automatically.
+- If `PROXY_PEERS` is set for per-peer routing, check the new peer's `allowed ips` in `docker exec wireguard wg show` (for example, `10.13.13.4/32`). Leave `PROXY_PEERS` alone if the new device should go straight through your home ISP. To send it through the upstream proxy instead, append its CIDR to `PROXY_PEERS` in `.env` and recreate both containers so `scripts/iptables.sh` reloads the rules:
+
+  ```sh
+  docker compose up -d --force-recreate wireguard proxy
+  ```
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -81,7 +103,7 @@ If your host only has standalone `docker-compose` installed, replace `docker com
 | `SERVERPORT` | `51820` | Host UDP port forwarded to `51820/udp` inside `wireguard`. |
 | `PEERS` | `phone,laptop` | Comma-separated WireGuard peer names. |
 | `PEERDNS` | `1.1.1.1` | DNS server written into generated peer configs. |
-| `INTERNAL_SUBNET` | `10.13.13.0` | WireGuard tunnel subnet (bypassed from `:9999` redirection). |
+| `INTERNAL_SUBNET` | `10.13.13.0` | WireGuard tunnel subnet (bypassed via `RETURN` before DNS/proxy rules). |
 | `WG_MTU` | `1420` | MTU for `wg0`. |
 | `LAN_SUBNET` | `192.168.1.0/24` | Home subnet bypassed via `RETURN` before DNS/proxy rules. |
 | `DNS_REDIRECT` | `true` | Redirect `wg0` port `53` (UDP/TCP) to local CoreDNS. |
@@ -97,23 +119,13 @@ If your host only has standalone `docker-compose` installed, replace `docker com
 
 The `vpn-pool-proxy` binary also accepts matching CLI flags (`-listen`, `-upstreams`, `-auth-file`, `-pool-per-ip`, `-max-age`, `-check-interval`, `-check-target`, `-verbose`).
 
-## Running tests
-
-```sh
-cd proxy
-go vet ./...
-go test -race -v ./...
-```
-
-The unit tests cover URL parsing and error redaction, HTTP/HTTPS `CONNECT` and SOCKS5 handshakes (including RFC 1929 auth, TLS, header limits, and CRLF checks), pool pre-warming/refill, idle expiration pruning, single retry on stale pooled sockets, and failover away from an unhealthy upstream.
-
 ## Limitations and trade-offs
 
 - HTTP/HTTPS `CONNECT` and SOCKS5 only proxy TCP. When `PROXY_ENABLED=true`, `scripts/iptables.sh` rejects non-LAN UDP `443` and `80` (QUIC) for proxied peers so clients fall back to TCP.
-- When `PROXY_ENABLED=true` and `PROXY_PEERS` is empty, `ip6tables` rejects forwarded IPv6 traffic from `wg0` (skipped if `ip6tables` is unavailable on the host). When `PROXY_PEERS` is set, `ip6tables` rejection is skipped so direct peers keep IPv6.
-- `coredns/Corefile` returns empty `NOERROR` responses for `AAAA` queries whenever `DNS_REDIRECT=true`, affecting all `wg0` peers even under selective `PROXY_PEERS`. Set `DNS_REDIRECT=false` or edit `coredns/Corefile` if direct peers need IPv6 DNS.
-- Leaving `PROXY_UPSTREAMS` empty while `PROXY_ENABLED=true` puts `vpn-pool-proxy` in standby while `iptables` still redirects TCP to `:9999`, which drops proxied TCP traffic.
-- Transparent redirection is Linux-only because it relies on `iptables` `REDIRECT` and `SO_ORIGINAL_DST` (`proxy/redir_linux.go`).
+- When `PROXY_ENABLED=true` and `PROXY_PEERS` is empty, `ip6tables` rejects forwarded IPv6 traffic from `wg0` (skipped if `ip6tables` is missing in the container or fails to add the rule, such as when host IPv6 is disabled). When `PROXY_PEERS` is set, `ip6tables` rejection is skipped so direct peers keep IPv6.
+- `coredns/Corefile` returns empty `NOERROR` responses for `AAAA` queries whenever `DNS_REDIRECT=true`, affecting all `wg0` peers even under selective `PROXY_PEERS` or `PROXY_ENABLED=false`. Set `DNS_REDIRECT=false` or edit `coredns/Corefile` if direct peers need IPv6 DNS.
+- Leaving `PROXY_UPSTREAMS` empty while `PROXY_ENABLED=true` puts `vpn-pool-proxy` in standby while `iptables` still redirects TCP to `:9999`, which refuses proxied TCP traffic (nothing is listening on `:9999`).
+- Transparent redirection is Linux-only and IPv4-only (`SO_ORIGINAL_DST` in `proxy/redir_linux.go` has `//go:build linux` with no non-Linux stub).
 - `PROXY_POOL_PER_IP` pools per configured URL entry in `PROXY_UPSTREAMS`, not per resolved DNS A record, and TLS certificate verification always uses the container's system CAs.
 - End-to-end encrypted HTTPS/HTTP2 connections cannot be split across multiple upstream proxies without breaking TLS. If an upstream proxy caps throughput per TCP socket, single multiplexed HTTP/2 transfers remain limited by that cap.
 - Because `proxy` uses `network_mode: service:wireguard`, recreating or restarting `wireguard` alone orphans `wg-pool-proxy`'s network namespace. Run `docker compose up -d --force-recreate proxy` afterward.
