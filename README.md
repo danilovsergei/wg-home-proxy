@@ -8,6 +8,39 @@ I built it because I needed two things from one home VPN: direct access to local
   <img src="docs/images/how-it-works.png" alt="How wg-home-proxy routes HomeLAN traffic to local services and Proxy Mode traffic through an HTTPS or SOCKS5 proxy" width="760" />
 </p>
 
+## Features
+
+- Your home LAN (`LAN_SUBNET`) always bypasses the upstream proxy, so local services stay reachable even in proxy mode.
+- Keeps a pre-warmed pool of outer connections per healthy configured upstream (`PROXY_POOL_PER_IP`) plus a shared 128-entry LRU TLS session cache for burst dials. Unlike `glider`, new client connections skip a fresh outer TCP and TLS handshake.
+- Checks upstream health on a schedule (`PROXY_CHECK_INTERVAL`), routes around unhealthy upstream entries automatically, and retries once via the next pooled socket or a fresh dial if a pooled connection goes stale.
+- Optionally redirects DNS to local caching CoreDNS (`DNS_REDIRECT=true`, forwarding to `1.1.1.1` and `8.8.8.8` with empty `AAAA` replies) and rejects non-LAN UDP `443`/`80` for proxied peers so QUIC falls back to TCP right away.
+- Supports direct home VPN, per-peer proxying, or two-profile phone switching (see [Routing modes](#routing-modes)), and accepts HTTP, HTTPS (`CONNECT`), and SOCKS5 upstreams (see [Upstream proxy formats](#upstream-proxy-formats)).
+- `vpn-pool-proxy` compiles to a single static Go binary (stdlib only) and runs as a read-only, non-root `alpine:3.20` sidecar with all Linux capabilities dropped and `no-new-privileges` set.
+
+### Benchmark vs. glider
+
+Measured on a home Linux server talking to a TLS 1.2 HTTPS `CONNECT` proxy (~163 ms ping RTT, `PROXY_POOL_PER_IP=5`) with all traffic going through the VPN and no domain bypass rules.
+
+Cold HTTPS requests to unrelated sites (from the home server, cold `glider`-style dial vs. a pre-warmed `vpn-pool-proxy` pool hit):
+
+| Site | Cold dial (`glider`-style) | `vpn-pool-proxy` (pool hit) | Change |
+| --- | ---: | ---: | ---: |
+| `www.google.com` | `1,052 ms` | `523 ms` | `-50%` |
+| `www.youtube.com` | `1,106 ms` | `545 ms` | `-51%` |
+| `1.1.1.1` | `1,146 ms` | `585 ms` | `-49%` |
+| `api.github.com` | `1,536 ms` | `956 ms` | `-38%` |
+
+End-to-end from an Android phone over WireGuard (6 parallel requests, 100% through VPN; 3 runs on `vpn-pool-proxy`):
+
+| Workload | Original `glider` | `vpn-pool-proxy` + CoreDNS |
+| --- | ---: | ---: |
+| DNS lookup *(CoreDNS UDP vs. proxied TCP)* | `87 ms` (`907 ms` when `glider` proxied DNS over TCP) | `26–58 ms` uncached (`11 ms` cached) |
+| 6 parallel small images (`dart:io`, cold) | `1,389 ms` | `847–944 ms` |
+| 6 parallel HD images (`dart:io`, ~850 KB total) | `3,761 ms` (2 upstream resets) | `1,569–1,999 ms` (`0` resets) |
+| 6 parallel small images (`cronet_http`, cold) | `1,635–1,698 ms` | `1,143–1,483 ms` |
+
+These gains cover DNS (from local CoreDNS forwarding directly over UDP), new connection setup, and parallel requests. Single-connection bulk downloads remain bounded by the upstream proxy's per-connection bandwidth cap (~200–335 KB/s in my test); in the `cronet_http` 6-HD-image single-socket test, total time was `2,956–3,035 ms` vs. `2,028 ms` in the earlier `glider` run.
+
 ## Routing modes
 
 The same server stack supports three setups without rebuilding containers:
