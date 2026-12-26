@@ -80,11 +80,13 @@ Add `?sni=proxy.example.com` when connecting by IP to a TLS proxy whose certific
    chown 1000:1000 secrets/proxy-auth.txt
    ```
 
-3. Build and start the stack:
+3. Start the stack (pulls the prebuilt multi-arch `ghcr.io/danilovsergei/wg-home-proxy:latest` image for `linux/amd64` and `linux/arm64`):
 
    ```sh
-   docker compose up -d --build
+   docker compose up -d
    ```
+
+   To build the proxy image locally from source instead, run `docker compose up -d --build`.
 
 4. Check tunnel status, proxy health checks, and export a peer QR code:
 

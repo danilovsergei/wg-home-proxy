@@ -1,0 +1,34 @@
+{
+  "prod_regexes": [
+    "^proxy/(?!.*_test\\.go$).*\\.go$",
+    "^scripts/.*\\.sh$"
+  ],
+  "test_regexes": [
+    "^proxy/.*_test\\.go$"
+  ],
+  "ignored_regexes": [
+    "^config/",
+    "^secrets/proxy-auth\\.txt$",
+    "^\\.env$"
+  ],
+  "high_risk_path_regexes": [
+    "\\.sql$",
+    "(^|/)migrations/",
+    "\\.(keystore|jks)$",
+    "^scripts/iptables\\.sh$",
+    "^\\.github/workflows/"
+  ],
+  "artifact_checks": [],
+  "suites": [
+    {
+      "name": "proxy",
+      "match": "^proxy/",
+      "command": "cd proxy && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -count=1 ./..."
+    },
+    {
+      "name": "scripts",
+      "match": "^scripts/",
+      "command": "sh -n scripts/iptables.sh"
+    }
+  ]
+}
