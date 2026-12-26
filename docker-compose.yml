@@ -1,0 +1,55 @@
+services:
+  wireguard:
+    image: lscr.io/linuxserver/wireguard:latest
+    container_name: wireguard
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+      - SERVERURL=${SERVERURL:-vpn.example.com}
+      - SERVERPORT=${SERVERPORT:-51820}
+      - PEERS=${PEERS:-phone,laptop}
+      - PEERDNS=${PEERDNS:-1.1.1.1}
+      - INTERNAL_SUBNET=${INTERNAL_SUBNET:-10.13.13.0}
+      - WG_MTU=${WG_MTU:-1420}
+      - LAN_SUBNET=${LAN_SUBNET:-192.168.1.0/24}
+      - DNS_REDIRECT=${DNS_REDIRECT:-true}
+      - PROXY_ENABLED=${PROXY_ENABLED:-true}
+      - PROXY_PEERS=${PROXY_PEERS:-}
+    ports:
+      - ${SERVERPORT:-51820}:51820/udp
+    volumes:
+      - ./config:/config
+      - ./scripts/iptables.sh:/etc/cont-init.d/99-rules.sh:ro
+      - ./coredns/Corefile:/config/coredns/Corefile:ro
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    restart: unless-stopped
+
+  proxy:
+    build: .
+    container_name: wg-pool-proxy
+    network_mode: service:wireguard
+    depends_on:
+      - wireguard
+    environment:
+      - PROXY_ENABLED=${PROXY_ENABLED:-true}
+      - PROXY_LISTEN=:9999
+      - PROXY_UPSTREAMS=${PROXY_UPSTREAMS:-}
+      - PROXY_AUTH_FILE=${PROXY_AUTH_FILE:-/etc/proxy/proxy-auth.txt}
+      - PROXY_POOL_PER_IP=${PROXY_POOL_PER_IP:-5}
+      - PROXY_MAX_AGE=${PROXY_MAX_AGE:-40s}
+      - PROXY_CHECK_INTERVAL=${PROXY_CHECK_INTERVAL:-30s}
+      - PROXY_CHECK_TARGET=${PROXY_CHECK_TARGET:-1.1.1.1:443}
+      - PROXY_VERBOSE=${PROXY_VERBOSE:-false}
+    volumes:
+      - ./secrets:/etc/proxy:ro
+    cap_drop:
+      - ALL
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

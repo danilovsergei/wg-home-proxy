@@ -1,0 +1,6 @@
+.env
+config/
+secrets/*
+!secrets/proxy-auth.txt.example
+*.bak
+proxy/vpn-pool-proxy
