@@ -65,33 +65,25 @@ If your host only has standalone `docker-compose` installed, replace `docker com
 
 ## Adding a new VPN client
 
-Give every physical device its own peer entry in `PEERS`. Sharing one peer key across two active devices makes their endpoints overwrite each other on the server and causes multi-second blackouts. Two profiles on the same phone (such as `HomeLAN` and `Proxy Mode`) can reuse that phone's single key safely.
+Each phone or laptop needs its own name in `PEERS` (two devices sharing one key will keep disconnecting each other).
 
-1. Append the new peer name to `PEERS=` in `.env`, keeping existing names unchanged (for example, `PEERS=phone,laptop,phone2`).
-2. Back up `./config/wg_confs/wg0.conf` if you want a rollback point, apply the change, and recreate `proxy` so it stays attached to `wireguard`'s network namespace:
+1. Add the new name to `PEERS=` in `.env` (for example, `PEERS=phone,laptop,phone2`).
+2. Restart the stack so `wireguard` creates the new client config and `proxy` stays connected to it:
 
    ```sh
    docker compose up -d
    docker compose up -d --force-recreate proxy
    ```
 
-3. Confirm existing peers kept their keys and export the new client config or QR code:
+3. Print the QR code and scan it in the WireGuard app on your new device:
 
    ```sh
-   docker exec wireguard wg show
    docker exec wireguard /app/show-peer phone2
    ```
 
-   The generated config file is also saved at `./config/peer_phone2/peer_phone2.conf`. On mobile clients, adding `PersistentKeepalive = 25` under `[Peer]` helps keep NAT mappings alive across Wi-Fi and cellular switches.
+   You can also grab the config file directly at `./config/peer_phone2/peer_phone2.conf`. On phones, add `PersistentKeepalive = 25` under `[Peer]` to keep the connection steady on mobile networks.
 
-Whether you need any proxy-side change depends on your current routing mode:
-
-- If `PROXY_PEERS` is blank (the default) or `PROXY_ENABLED=false`, no proxy-side changes are needed. The new peer inherits the existing rules automatically.
-- If `PROXY_PEERS` is set for per-peer routing, check the new peer's `allowed ips` in `docker exec wireguard wg show` (for example, `10.13.13.4/32`). Leave `PROXY_PEERS` alone if the new device should go straight through your home ISP. To send it through the upstream proxy instead, append its CIDR to `PROXY_PEERS` in `.env` and recreate both containers so `scripts/iptables.sh` reloads the rules:
-
-  ```sh
-  docker compose up -d --force-recreate wireguard proxy
-  ```
+No proxy changes are needed by default. If you use `PROXY_PEERS` to proxy only certain devices, check the new device's IP with `docker exec wireguard wg show`, add it to `PROXY_PEERS` in `.env` if you want it proxied (for example, `10.13.13.4/32`), and run `docker compose up -d --force-recreate wireguard proxy`.
 
 ## Configuration
 
